@@ -9,6 +9,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -60,14 +61,15 @@ type connState struct {
 // name is the map key, so the two can never disagree.
 type stmtUsage struct {
 	usageCount   int
-	timeLastUsed int
+	timeLastUsed time.Time
 }
 
 // ConnPreparedStmt is metadata associated with a prepared statement on a connection.
+// Set TimeLastUsed from time.Now() so comparisons use the monotonic clock.
 type ConnPreparedStmt struct {
 	Name         string
 	UsageCount   int
-	TimeLastUsed int
+	TimeLastUsed time.Time
 }
 
 // connStateOf returns the connection's state, creating it on the connection's first
@@ -94,11 +96,11 @@ func LoginUser(conn *pgxpool.Conn) string {
 // A sorting function for ConnPreparedStmt that is based on a statement's deallocation priority.
 // Statements that were created in the current Session have the least priority.
 // Afterward, usage count is considered and then least-recently-used.
-func sortConnPreparedStmtBasedOnDeallocationPriority(sessionLinkCreatedTime int) func(i, j ConnPreparedStmt) int {
+func sortConnPreparedStmtBasedOnDeallocationPriority(sessionLinkCreatedTime time.Time) func(i, j ConnPreparedStmt) int {
 	return func(i, j ConnPreparedStmt) int {
 		// If statement i was used after session link created and j was used before, j should be prioritized for deallocation
-		iUsedAfter := i.TimeLastUsed > sessionLinkCreatedTime
-		jUsedAfter := j.TimeLastUsed > sessionLinkCreatedTime
+		iUsedAfter := i.TimeLastUsed.After(sessionLinkCreatedTime)
+		jUsedAfter := j.TimeLastUsed.After(sessionLinkCreatedTime)
 		if iUsedAfter && !jUsedAfter {
 			return 1
 		}
@@ -111,17 +113,17 @@ func sortConnPreparedStmtBasedOnDeallocationPriority(sessionLinkCreatedTime int)
 			return usageDiff
 		}
 		// Both used before or both used after session with the same usage count, use LRU behavior
-		return i.TimeLastUsed - j.TimeLastUsed
+		return i.TimeLastUsed.Compare(j.TimeLastUsed)
 	}
 }
 
 // StmtsToDeallocate returns the names of the n least-used prepared statements.
-func StmtsToDeallocate(connPreparedStmts map[string]ConnPreparedStmt, stmtsToDeallocate int, sessionLinkCreatedTime int) []string {
+func StmtsToDeallocate(connPreparedStmts map[string]ConnPreparedStmt, stmtsToDeallocate int, sessionLinkCreatedTime time.Time) []string {
 	return leastValuableStmts(slices.Collect(maps.Values(connPreparedStmts)), stmtsToDeallocate, sessionLinkCreatedTime)
 }
 
 // stmtsToDeallocate returns the names of the n statements Release should evict first.
-func (s *connState) stmtsToDeallocate(n int, sessionLinkCreatedTime int) []string {
+func (s *connState) stmtsToDeallocate(n int, sessionLinkCreatedTime time.Time) []string {
 	stmts := make([]ConnPreparedStmt, 0, len(s.stmts))
 	for name, usage := range s.stmts {
 		stmts = append(stmts, ConnPreparedStmt{Name: name, UsageCount: usage.usageCount, TimeLastUsed: usage.timeLastUsed})
@@ -131,7 +133,7 @@ func (s *connState) stmtsToDeallocate(n int, sessionLinkCreatedTime int) []strin
 
 // leastValuableStmts sorts stmts by deallocation priority, in place, and returns the
 // names of the first stmtsToDeallocate.
-func leastValuableStmts(stmts []ConnPreparedStmt, stmtsToDeallocate int, sessionLinkCreatedTime int) []string {
+func leastValuableStmts(stmts []ConnPreparedStmt, stmtsToDeallocate int, sessionLinkCreatedTime time.Time) []string {
 	if stmtsToDeallocate <= 0 || len(stmts) == 0 {
 		return nil
 	}

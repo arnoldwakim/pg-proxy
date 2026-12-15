@@ -51,7 +51,7 @@ type SessionLink struct {
 
 	connState                  *connState // the conn's state; nil once released, or with no conn
 	namedPreparedStmtThreshold int
-	createdTime                int
+	createdTime                time.Time
 	sessionLinkTags            []string
 	token                      string // opaque token from RoleSession.Set when role management is enabled
 	role                       RoleSession
@@ -204,13 +204,12 @@ func (link *SessionLink) Idle() bool {
 
 // Cancel cancels an in-flight request on the underlying Postgres connection.
 func (link *SessionLink) Cancel() error {
-	return link.abort.cancel(link)
+	return link.abort.Cancel()
 }
 
 func (link *SessionLink) cancelLocked() error {
 	if link.conn == nil {
-		// The connection has already been released, so there's nothing to cancel
-		return nil
+		return nil // a NewFrontendLink link has no connection to cancel
 	}
 	pgConn := link.conn.Conn().PgConn()
 	pgproxy.Logger().Debug("Canceling PG connection", "PID", pgConn.PID())
@@ -486,7 +485,7 @@ func (link *SessionLink) nonIdleReleaseLogMessage(computedState string, pid uint
 // call concurrently with Receive() — net.Conn.Close() is goroutine-safe and
 // will cause a blocking Read to return immediately.
 func (link *SessionLink) ForceClose() bool {
-	return link.abort.forceClose(link)
+	return link.abort.ForceClose()
 }
 
 func (link *SessionLink) forceCloseLocked() bool {
@@ -582,7 +581,7 @@ func (link *SessionLink) recordPreparedStatement(preparedStatement prepared.Prep
 			return nil
 		}
 		usage.usageCount++
-		usage.timeLastUsed = time.Now().Nanosecond()
+		usage.timeLastUsed = time.Now()
 		if usage.usageCount > state.stats.preparedStmtsMaxUsage {
 			state.stats.preparedStmtsMaxUsage = usage.usageCount
 		}
@@ -591,7 +590,7 @@ func (link *SessionLink) recordPreparedStatement(preparedStatement prepared.Prep
 	}
 
 	state.stats.preparedStmtsCreatedCount++
-	state.stmts[stmtName] = &stmtUsage{timeLastUsed: time.Now().Nanosecond()}
+	state.stmts[stmtName] = &stmtUsage{timeLastUsed: time.Now()}
 	link.exportStats()
 
 	return nil

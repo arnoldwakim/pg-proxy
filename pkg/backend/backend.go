@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -56,6 +57,9 @@ type LinkFactory func(*pgxpool.Conn, link.Options) (link.Link, error)
 // pool selected, after any replica fallback, and the effective Postgres role)
 // and never receives the link or underlying connection.
 // A nil annotator leaves CheckoutMeta.Annotation nil.
+//
+// It runs on the session goroutine at every checkout and must be fast and free
+// of side effects: nothing pairs it with a release.
 type CheckoutAnnotator func(session.CheckoutMeta) any
 
 // Config configures one logical cluster backend.
@@ -248,9 +252,9 @@ func effectiveRoleForCheckout(passthroughRole string, role link.RoleSession, con
 func (r *Runtime) runCheckoutAnnotator(meta session.CheckoutMeta, tags []string) (annotation any) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			annotation = nil
 			_ = pgproxy.Metrics().Count("pg_proxy.backend.checkout_annotator_panic", 1, tags, 1)
-			pgproxy.Logger().Error("checkout annotator panicked", "cluster", r.clusterName, "panic", recovered)
+			pgproxy.Logger().Error("checkout annotator panicked",
+				"cluster", r.clusterName, "panic", recovered, "stack", string(debug.Stack()))
 		}
 	}()
 	return r.checkoutAnnotator(meta)

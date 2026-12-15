@@ -50,7 +50,7 @@ func (p *tcpLivenessProbe) IsDisconnected() bool {
 		}}
 		n, err := unix.Poll(fds, 0) // timeout=0: non-blocking
 		if err != nil {
-			if err == syscall.EINTR {
+			if errors.Is(err, syscall.EINTR) {
 				// Signal interrupted the call, not a disconnect.
 				return
 			}
@@ -139,7 +139,7 @@ func (s *Session) handleClientDisconnect(cancel context.CancelCauseFunc) {
 	s.clientDisconnected.Store(true)
 	cancel(ErrClientDisconnected) // abort a pending AcquireConnection with an identifiable cause
 
-	s.forceCloseHandleOnClientDisconnect(s.abortHandle.Load())
+	s.forceCloseOnClientDisconnect()
 }
 
 // clientMonitor polls the client TCP connection to detect disconnection

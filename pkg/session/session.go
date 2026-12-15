@@ -188,7 +188,7 @@ type Session struct {
 
 	obsVals               *SessionObservabilityValues
 	metrics               Metrics
-	observers             []observerSlot
+	observers             []Observer // an entry is nil once that observer is disabled
 	enableTraceParameters bool
 	paramTypes            *bindParamTypes // allocated on the first statement Describe
 
@@ -370,7 +370,7 @@ func New(cfg Config) *Session {
 		obsVals:                      createSessionObservabilityValues(cfg.User, cfg.Database, cfg.Service, cfg.PassthroughUser),
 		metrics:                      resolveMetrics(cfg.Metrics),
 		mirroring:                    cfg.Mirroring, mirrorBudget: cfg.MirrorBudget,
-		clientDisconnected: disconnected, observers: initObserverSlots(cfg.Observers),
+		clientDisconnected: disconnected, observers: initObservers(cfg.Observers),
 		enableTraceParameters: cfg.EnableTraceParameters,
 		clientDisconnectTimer: cfg.ClientDisconnectTimer,
 	}
@@ -543,6 +543,8 @@ func (s *Session) PendingBackend() Backend {
 	}
 	return nil
 }
+
+// ReadStates takes no lock. Call it on the session goroutine.
 func (s *Session) ReadStates() []ReadStateConfig {
 	return readStatesToConfig(s.currentReadStates())
 }
@@ -579,8 +581,18 @@ func (s *Session) ApplyStateRemapping() bool     { return s.handleStateRemapping
 func (s *Session) RecordNewPreparedStatement(action actions.ClientMessageAction) (bool, error) {
 	return s.handleRecordNewPreparedStmt(action)
 }
+
+// ForceCloseBackendOnClientDisconnect force-closes backendLink as the client
+// monitor does after a disconnect. It acts only on the held link, through the
+// session's AbortHandle, so it never reaches a link the session has released.
+// Call it on the session goroutine.
+//
+// Deprecated: the client monitor force-closes the held link itself.
 func (s *Session) ForceCloseBackendOnClientDisconnect(backendLink link.Link) {
-	s.forceCloseHandleOnClientDisconnect(link.AbortHandleFor(backendLink))
+	if backendLink == nil || backendLink != s.link.bare() {
+		return
+	}
+	s.forceCloseOnClientDisconnect()
 }
 
 // setLink publishes backendLink, or clears the held link when it is nil. A
@@ -604,9 +616,9 @@ func (s *Session) releaseCurrentLink(recordClientDisconnect bool) {
 	}
 	destroyedByRelease := recordClientDisconnect && !s.link.Idle()
 	// Fence out-of-band Cancel and ForceClose before the connection goes back to
-	// the pool. MarkReleased is idempotent, so a link that also fences itself in
-	// Release is unaffected.
-	s.abortHandle.Swap(nil).MarkReleased()
+	// the pool; setLink below unpublishes the handle. MarkReleased is idempotent,
+	// so a link that also fences itself in Release is unaffected.
+	s.abortHandle.Load().MarkReleased()
 	releaseErr := s.link.Release() // a mirroring checkout's tap queues the shadow's release first
 	if destroyedByRelease {
 		s.recordBackendDestroyedOnClientDisconnect("release")
@@ -1124,7 +1136,7 @@ func (s *Session) startMirrorWorker(tags []string) {
 		return s.mirroring.AcquireShadow(ctx, shadowDB, req)
 	}
 	// Snapshot on the session goroutine: the worker must not read pStmtState itself.
-	// Confirmed-only is enough: this runs only with s.link == nil, and the release path
+	// Confirmed-only is enough: this runs only while no link is held, and the release path
 	// invalidates pending stmts just before clearing the link. The backend-remap abort does
 	// not, so a stmt left pending there costs one batch, counted by catalog_miss.
 	s.mirrorWorker = mirror.NewWorker(s.mirror, acquire, tags, s.pStmtState.ListConfirmedNamedStmts())
@@ -1171,7 +1183,7 @@ func (s *Session) handleProxyMsgToPg(action ClientMessageAction) error {
 		// publishing abortHandle, seen no handle, skipped ForceClose, and
 		// exited. Re-check so we don't block on Receive() with a dead client.
 		if s.clientDisconnected.Load() {
-			s.forceCloseHandleOnClientDisconnect(s.abortHandle.Load())
+			s.forceCloseOnClientDisconnect()
 			return &clientDisconnectedError{cause: context.Canceled}
 		}
 	}
@@ -1242,8 +1254,9 @@ func (s *Session) handleRecordNewPreparedStmt(action ClientMessageAction) (proxy
 				return false, fmt.Errorf("error flushing proxied msg(s) to client: %w", err)
 			}
 			s.notifyClientFlushSucceeded()
-			return false, nil
 		}
+		// A Parse discarded after an earlier error must not enter the pending queue.
+		return false, nil
 	}
 	s.pStmtState.EnqueuePendingStmt(preparedStatement, false)
 	if !preparedStatement.IsProxyNamedPreparedStmt() {
@@ -1671,8 +1684,8 @@ func (s *Session) close(err error) {
 	}
 }
 
-func (s *Session) forceCloseHandleOnClientDisconnect(handle *link.AbortHandle) {
-	if handle.ForceClose() {
+func (s *Session) forceCloseOnClientDisconnect() {
+	if s.abortHandle.Load().ForceClose() {
 		s.recordBackendDestroyedOnClientDisconnect("force_close")
 	}
 }
